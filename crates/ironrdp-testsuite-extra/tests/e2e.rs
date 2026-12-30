@@ -11284,8 +11284,9 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
 }
 
 /// Runs a client behind a proxy that cuts the first connection `session_age` after the client reports it.
+/// The embedder agrees to the reconnection after `decision_time`, which passes at once.
 /// Returns when the client reported that connection, when the proxy cut it, and when the next one arrived.
-async fn reconnect_after_cut(session_age: Duration) -> (Instant, Instant, Instant) {
+async fn reconnect_after_cut(session_age: Duration, decision_time: Duration) -> (Instant, Instant, Instant) {
     use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
 
     with_auto_reconnect_server(false, async move |server_addr, _, _display_tx| {
@@ -11311,7 +11312,7 @@ async fn reconnect_after_cut(session_age: Duration) -> (Instant, Instant, Instan
         let input = client.input_sender();
         let client_task = tokio::task::spawn_local(client.run());
 
-        let times = tokio::time::timeout(Duration::from_secs(20), async {
+        let times = tokio::time::timeout(decision_time + Duration::from_secs(20), async {
             while !matches!(
                 output_rx.recv().await.expect("the client is running"),
                 RdpOutputEvent::Connected
@@ -11326,7 +11327,16 @@ async fn reconnect_after_cut(session_age: Duration) -> (Instant, Instant, Instan
                 if let RdpOutputEvent::AutoReconnecting { response, .. } =
                     output_rx.recv().await.expect("the client is running")
                 {
-                    assert!(response.send(AutoReconnectDecision::Continue).is_ok());
+                    if !decision_time.is_zero() {
+                        tokio::time::pause();
+                        tokio::time::advance(decision_time).await;
+                        tokio::time::resume();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    assert!(
+                        response.send(AutoReconnectDecision::Continue).is_ok(),
+                        "the client gave up"
+                    );
                     break;
                 }
             }
@@ -11345,7 +11355,7 @@ async fn reconnect_after_cut(session_age: Duration) -> (Instant, Instant, Instan
 // oracle: mutant fixed pause of one second before every reconnection attempt
 #[tokio::test]
 async fn established_session_reconnects_without_a_pause() {
-    let (_, cut_at, reconnected_at) = reconnect_after_cut(Duration::from_millis(1_200)).await;
+    let (_, cut_at, reconnected_at) = reconnect_after_cut(Duration::from_millis(1_200), Duration::ZERO).await;
 
     let pause = reconnected_at - cut_at;
     assert!(pause < Duration::from_secs(1), "the client waited {pause:?}");
@@ -11355,7 +11365,7 @@ async fn established_session_reconnects_without_a_pause() {
 // another
 #[tokio::test]
 async fn session_lost_at_once_reconnects_after_a_pause() {
-    let (connected_at, _, reconnected_at) = reconnect_after_cut(Duration::ZERO).await;
+    let (connected_at, _, reconnected_at) = reconnect_after_cut(Duration::ZERO, Duration::ZERO).await;
 
     // The client reports the connection shortly after it was established, so allow for a delayed report.
     let interval = reconnected_at - connected_at;
@@ -11363,6 +11373,12 @@ async fn session_lost_at_once_reconnects_after_a_pause() {
         interval > Duration::from_millis(500),
         "the client reconnected after {interval:?}"
     );
+}
+
+// oracle: mutant with a limit of 30 s, which ends the session of an embedder that waits for the network
+#[tokio::test]
+async fn reconnection_waits_for_a_late_decision() {
+    reconnect_after_cut(Duration::ZERO, Duration::from_secs(3_600)).await;
 }
 
 // oracle: spec MS-RDPBCGR §2.2.11.3.1 (allowDisplayUpdates); mutant requesting the redraw after the logon while display

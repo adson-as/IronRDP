@@ -276,6 +276,9 @@ pub enum RdpOutputEvent {
         disconnect_reason: u32,
         attempt: u32,
         maximum_attempts: u32,
+        /// The client waits for the decision without a limit, so an embedder can hold it back until the network returns.
+        ///
+        /// Dropping it has the same effect as [`AutoReconnectDecision::Stop`].
         response: oneshot::Sender<AutoReconnectDecision>,
     },
     /// A cookie-based reconnect has completed successfully.
@@ -2377,12 +2380,8 @@ impl RdpClient {
             return false;
         }
 
-        let decision = cancelable_operation(
-            tokio::time::timeout(Duration::from_secs(30), receiver),
-            &mut self.close_receiver,
-        )
-        .await;
-        if !matches!(decision, Some(Ok(Ok(AutoReconnectDecision::Continue)))) {
+        let decision = cancelable_operation(receiver, &mut self.close_receiver).await;
+        if !matches!(decision, Some(Ok(AutoReconnectDecision::Continue))) {
             return false;
         }
 
