@@ -2139,6 +2139,9 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
+            if reconnect_attempt != 0 {
+                self.discard_queued_user_input();
+            }
             let outcome = Box::pin(active_session(
                 framed,
                 connection_result,
@@ -2345,6 +2348,24 @@ impl RdpClient {
         send_cancellable_output_event(&self.output_event_sender, event, &mut self.close_receiver)
             .await
             .unwrap_or(false)
+    }
+
+    /// Drops the user input that waits for the session, and keeps the other requests.
+    ///
+    /// The user aimed it at the picture from before the connection was lost, so it must not reach the resumed desktop.
+    fn discard_queued_user_input(&mut self) {
+        let mut requests = Vec::new();
+        while let Ok(event) = self.input_event_receiver.try_recv() {
+            if !event.is_user_input() {
+                requests.push(event);
+            }
+        }
+        for request in requests {
+            // The queue was just emptied, so it only lacks room when the embedder fills it at this moment.
+            if self.input_event_sender.try_send(request).is_err() {
+                warn!("Dropped a request that was queued before the reconnection");
+            }
+        }
     }
 
     async fn try_auto_reconnect(

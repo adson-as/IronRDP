@@ -11469,6 +11469,99 @@ async fn reconnection_stops_when_the_logon_is_refused() {
     .await;
 }
 
+// oracle: mutant keeping the queued input, which the resumed desktop then receives; mutant dropping the whole queue,
+// which loses the request to suppress display updates
+#[tokio::test]
+async fn reconnection_discards_input_from_before_it() {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpInputEvent, RdpOutputEvent};
+    use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+
+    struct KeyRecorder(UnboundedSender<KeyboardEvent>);
+
+    impl RdpServerInputHandler for KeyRecorder {
+        fn keyboard(&mut self, event: KeyboardEvent) {
+            let _ = self.0.send(event);
+        }
+        fn mouse(&mut self, _: MouseEvent) {}
+    }
+
+    let key = |code| {
+        RdpInputEvent::FastPath(
+            [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), code)]
+                .into_iter()
+                .collect(),
+        )
+    };
+    let (contexts, mut context_rx) = mpsc::unbounded_channel();
+    let (keys, mut key_rx) = mpsc::unbounded_channel();
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let acceptor = test_tls_identity().make_acceptor().expect("build the TLS acceptor");
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(KeyRecorder(keys))
+        .with_display_handler(RecordingDisplay {
+            contexts,
+            updates: Arc::new(Mutex::new(display_rx)),
+        })
+        .with_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+
+    Box::pin(with_server(
+        server,
+        display_tx,
+        async move |server_addr, _, _, _display_tx| {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = shutdown_test_client_config(listener.local_addr().unwrap(), USERNAME, PASSWORD, false);
+            let (cut_tx, cut_rx) = oneshot::channel();
+            let proxy_task = tokio::task::spawn_local(proxy_with_cut(listener, server_addr, cut_rx));
+            let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+            let client = RdpClient::new(config, output_tx).with_auto_reconnect(1);
+            let input = client.input_sender();
+            let client_task = tokio::task::spawn_local(client.run());
+
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !input.auto_reconnect_cookie_available() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                context_rx.recv().await.expect("the first display context");
+                cut_tx.send(()).unwrap();
+                loop {
+                    match output_rx.recv().await.expect("the client is running") {
+                        RdpOutputEvent::AutoReconnecting { response, .. } => {
+                            input.try_send(key(0x1E)).unwrap();
+                            input.try_send(RdpInputEvent::SuppressOutput(true)).unwrap();
+                            assert!(response.send(AutoReconnectDecision::Continue).is_ok());
+                        }
+                        RdpOutputEvent::AutoReconnected => break,
+                        _ => {}
+                    }
+                }
+                let resumed = context_rx.recv().await.expect("the second display context");
+                assert!(poll_until(|| resumed.display_suppressed.load(Ordering::Relaxed)).await);
+
+                input.try_send(key(0x30)).unwrap();
+                let first = key_rx.recv().await.expect("the server is running");
+                assert!(
+                    matches!(first, KeyboardEvent::Pressed { code: 0x30, .. }),
+                    "the resumed session received {first:?}"
+                );
+            })
+            .await
+            .expect("the client reconnects");
+            input.request_close();
+            client_task.await.unwrap();
+            proxy_task.abort();
+        },
+    ))
+    .await;
+}
+
 // oracle: spec MS-RDPBCGR §2.2.11.3.1 (allowDisplayUpdates); mutant requesting the redraw after the logon while display
 // updates are suppressed, which resumes them
 #[tokio::test]
