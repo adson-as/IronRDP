@@ -1748,6 +1748,8 @@ impl RdpClient {
         let mut server_redirections = 0;
         // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
         let mut just_redirected = false;
+        // Whether the next session replaces one that lost its transport, also after redirections on the way to it.
+        let mut transport_lost = false;
         let mut bitmap_dumper: Option<crate::bitmap_dump::BitmapDumper> = None;
         let mut bitmap_dump_failed = false;
 
@@ -2139,7 +2141,9 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
-            if reconnect_attempt != 0 {
+            // UNTESTED: a server that redirects the client while it reconnects.
+            // Queue a key before the reconnection and check that the redirection target does not receive it.
+            if core::mem::take(&mut transport_lost) {
                 self.discard_queued_user_input();
             }
             let outcome = Box::pin(active_session(
@@ -2274,6 +2278,7 @@ impl RdpClient {
                                 )
                                 .await
                             {
+                                transport_lost = true;
                                 continue;
                             }
                             error
