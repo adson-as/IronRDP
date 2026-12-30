@@ -1800,7 +1800,7 @@ impl RdpClient {
                             .try_auto_reconnect(
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
+                                auto_reconnect_cookie.as_ref().filter(|_| !is_logon_refused(&error)),
                                 AUTO_RECONNECT_DELAY,
                             )
                             .await
@@ -1884,7 +1884,7 @@ impl RdpClient {
                                 .try_auto_reconnect(
                                     auto_reconnect_policy,
                                     &mut reconnect_attempt,
-                                    auto_reconnect_cookie.as_ref(),
+                                    auto_reconnect_cookie.as_ref().filter(|_| !is_logon_refused(&error)),
                                     AUTO_RECONNECT_DELAY,
                                 )
                                 .await
@@ -1923,7 +1923,7 @@ impl RdpClient {
                             .try_auto_reconnect(
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
+                                auto_reconnect_cookie.as_ref().filter(|_| !is_logon_refused(&error)),
                                 AUTO_RECONNECT_DELAY,
                             )
                             .await
@@ -1962,7 +1962,7 @@ impl RdpClient {
                             .try_auto_reconnect(
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
+                                auto_reconnect_cookie.as_ref().filter(|_| !is_logon_refused(&error)),
                                 AUTO_RECONNECT_DELAY,
                             )
                             .await
@@ -2001,7 +2001,7 @@ impl RdpClient {
                             .try_auto_reconnect(
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
+                                auto_reconnect_cookie.as_ref().filter(|_| !is_logon_refused(&error)),
                                 AUTO_RECONNECT_DELAY,
                             )
                             .await
@@ -2395,6 +2395,69 @@ impl RdpClient {
         let _ = self
             .output_event_sender
             .try_send(RdpOutputEvent::Terminated(Ok(GracefulDisconnectReason::UserInitiated)));
+    }
+}
+
+/// Whether the server or the gateway refused the credentials.
+///
+/// Another attempt with the same ones cannot succeed, and may lock the account.
+fn is_logon_refused(error: &ironrdp_connector::ConnectorError) -> bool {
+    let mut cause: Option<&(dyn core::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<ironrdp_connector::ConnectorError>() {
+            match error.kind() {
+                ironrdp_connector::ConnectorErrorKind::AccessDenied => return true,
+                ironrdp_connector::ConnectorErrorKind::Credssp(error) => return is_sspi_logon_refused(error),
+                _ => {}
+            }
+        }
+        if let Some(error) = error.downcast_ref::<ironrdp_connector::sspi::Error>() {
+            return is_sspi_logon_refused(error);
+        }
+        #[cfg(feature = "gateway")]
+        if let Some(error) = error.downcast_ref::<ironrdp_mstsgu::Error>() {
+            // E_PROXY_RAP_ACCESSDENIED, E_PROXY_NAP_ACCESSDENIED, E_PROXY_COOKIE_AUTHENTICATION_ACCESS_DENIED
+            // ([MS-TSGU] 2.2.6), alone or as an HRESULT, and SEC_E_LOGON_DENIED.
+            if matches!(
+                error.kind(),
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(401 | 403)
+                    | ironrdp_mstsgu::GwErrorKind::GatewayCode(
+                        0x59DA | 0x59DB | 0x59F8 | 0x8007_59DA | 0x8007_59DB | 0x8007_59F8 | 0x8009_030C
+                    )
+            ) {
+                return true;
+            }
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn is_sspi_logon_refused(error: &ironrdp_connector::sspi::Error) -> bool {
+    use ironrdp_connector::sspi::ErrorKind;
+    use ironrdp_connector::sspi::credssp::NStatusCode;
+
+    const ACCESS_DENIED: NStatusCode = NStatusCode(0xC000_0022);
+    const ACCOUNT_EXPIRED: NStatusCode = NStatusCode(0xC000_0193);
+
+    match error.nstatus {
+        Some(status) => matches!(
+            status,
+            ACCESS_DENIED
+                | ACCOUNT_EXPIRED
+                | NStatusCode::NO_SUCH_USER
+                | NStatusCode::WRONG_PASSWORD
+                | NStatusCode::LOGON_FAILURE
+                | NStatusCode::ACCOUNT_RESTRICTION
+                | NStatusCode::INVALID_LOGON_HOURS
+                | NStatusCode::INVALID_WORKSTATION
+                | NStatusCode::PASSWORD_EXPIRED
+                | NStatusCode::ACCOUNT_DISABLED
+                | NStatusCode::LOGON_TYPE_NOT_GRANTED
+                | NStatusCode::PASSWORD_MUST_CHANGE
+                | NStatusCode::ACCOUNT_LOCKED_OUT
+        ),
+        None => matches!(error.error_type, ErrorKind::LogonDenied | ErrorKind::UnknownCredentials),
     }
 }
 

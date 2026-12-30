@@ -11381,6 +11381,94 @@ async fn reconnection_waits_for_a_late_decision() {
     reconnect_after_cut(Duration::ZERO, Duration::from_secs(3_600)).await;
 }
 
+/// Forwards connections to `server_addr`, and cuts the first one when `cut` arrives.
+async fn proxy_with_cut(listener: TcpListener, server_addr: SocketAddr, cut: oneshot::Receiver<()>) {
+    let (mut client, _) = listener.accept().await.unwrap();
+    let mut server = TcpStream::connect(server_addr).await.unwrap();
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => panic!("the session ended by itself"),
+        cut = cut => cut.unwrap(),
+    }
+    drop((client, server));
+    while let Ok((mut client, _)) = listener.accept().await {
+        let mut server = TcpStream::connect(server_addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    }
+}
+
+// oracle: mutant retrying a refused logon, which locks the account sooner
+#[tokio::test]
+async fn reconnection_stops_when_the_logon_is_refused() {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+
+    let identity = test_tls_identity();
+    let acceptor = identity.make_acceptor().expect("build the TLS acceptor");
+    let logons = Arc::new(AtomicUsize::new(0));
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(acceptor, identity.pub_key)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .with_connection_handler(Some(Box::new(LockOutAfterFirst(Arc::clone(&logons)))))
+        .with_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+
+    Box::pin(with_server(
+        server,
+        display_tx,
+        async move |server_addr, _, _, _display_tx| {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config =
+                shutdown_test_client_config(listener.local_addr().unwrap(), HYBRID_USER, HYBRID_PASSWORD, true);
+            let (cut_tx, cut_rx) = oneshot::channel();
+            let proxy_task = tokio::task::spawn_local(proxy_with_cut(listener, server_addr, cut_rx));
+            let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+            let client = RdpClient::new(config, output_tx).with_auto_reconnect(3);
+            let input = client.input_sender();
+            let client_task = tokio::task::spawn_local(client.run());
+
+            let (attempts, error) = tokio::time::timeout(Duration::from_secs(20), async {
+                while !input.auto_reconnect_cookie_available() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                cut_tx.send(()).unwrap();
+                let mut attempts = 0;
+                loop {
+                    match output_rx.recv().await.expect("the client is running") {
+                        RdpOutputEvent::AutoReconnecting { response, .. } => {
+                            attempts += 1;
+                            let _ = response.send(AutoReconnectDecision::Continue);
+                        }
+                        RdpOutputEvent::ConnectionFailure(error) => break (attempts, error),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the client reports the refusal");
+            client_task.await.unwrap();
+            proxy_task.abort();
+
+            assert_eq!(
+                credssp_status::<()>(Err(error)),
+                Some(server::NStatusCode::ACCOUNT_LOCKED_OUT)
+            );
+            assert_eq!(attempts, 1, "the client repeated the refused logon");
+            assert_eq!(logons.load(Ordering::SeqCst), 2);
+        },
+    ))
+    .await;
+}
+
 // oracle: spec MS-RDPBCGR §2.2.11.3.1 (allowDisplayUpdates); mutant requesting the redraw after the logon while display
 // updates are suppressed, which resumes them
 #[tokio::test]
